@@ -4,11 +4,11 @@ Real-time browser streaming and remote input for openpilot UI.
 
 This is a port of the original Qt-based remote UI streamer by [ecpp](https://github.com/ecpp/op-remote-ui). The openpilot UI has moved from Qt (C++) to raylib/pyray (Python), so the original implementation is no longer functional in newer releases of openpilot. This fixes that.
 
-Current primary path is Python + raylib/pyray:
+Current primary path is Python + raylib (openpilot's `raylib_nb` bindings):
 
 - Frame capture: `frame_streamer.py`
 - Input injection: `touch_injector.py`
-- UI integration helper: `remote_ui.py`
+- UI integration: `remote_ui_auto.py`, `remote_ui.py`
 - Browser server: `stream_server.py`
 
 The C++/Qt files are kept in `legacy/` as an implementation reference:
@@ -21,11 +21,11 @@ The C++/Qt files are kept in `legacy/` as an implementation reference:
 
 This project moves openpilot UI frames from the render loop to a browser with no disk writes:
 
-1. Once a browser connects, the UI process grabs the framebuffer each frame (only the GPU readback runs on the render thread) and a worker thread JPEG-encodes it.
+1. Once a browser connects, the UI process copies the framebuffer (only the copy runs on the render thread) and a worker thread JPEG-encodes it.
 2. The encoded frame is written into POSIX shared memory at `/dev/shm/openpilot_ui_frames`.
 3. `stream_server.py` reads shared memory and broadcasts frames over one WebSocket per browser.
 4. The browser draws frames on a `<canvas>` and sends touch, mouse, scroll and keyboard input back over the same WebSocket (`POST /input` is a fallback).
-5. Input is forwarded to `/tmp/ui_touch_socket`, where `touch_injector.py` applies it to pyray input hooks.
+5. Input is forwarded to `/tmp/ui_touch_socket`, where `touch_injector.py` applies it to raylib input hooks.
 6. The server publishes its client count, the browsers' network delay and their requested frame width in `/dev/shm/openpilot_ui_clients`, which the UI uses to adapt.
 
 The browser page can be installed as a PWA ("Add to Home Screen"), which runs it full screen in landscape.
@@ -35,7 +35,7 @@ The browser page can be installed as a PWA ("Add to Home Screen"), which runs it
 ### Python (active)
 
 - `frame_streamer.py`
-    - Captures with `pyray.load_image_from_screen()` and hands the image to an encoder thread, so encoding doesn't add to UI frame time. Frames are skipped, not queued, while the encoder is busy.
+    - Copies raylib's CPU-rendered screen (`raylib_nb.cpu.screen()`) and hands it to an encoder thread, so encoding doesn't add to UI frame time. Frames are skipped, not queued, while the encoder is busy.
     - Skips re-encoding when the screen hasn't changed, re-announcing the previous frame once a second so the stream doesn't look stalled.
     - Adapts JPEG quality (55 to 90) and frame rate (4 to 10 FPS) to encode time, frame size and network delay; drops to 1 FPS with no browser connected.
     - Encodes at half resolution when every connected browser is small enough not to need full size.
@@ -43,7 +43,7 @@ The browser page can be installed as a PWA ("Add to Home Screen"), which runs it
 
 - `touch_injector.py`
     - Listens on Unix socket `/tmp/ui_touch_socket` for newline-delimited JSON input events.
-    - Monkeypatches pyray polled input functions (mouse, touch, wheel and keyboard) to expose remote state, falling back to local input.
+    - Monkeypatches `raylib_nb`'s polled input functions (mouse, touch, wheel and keyboard) to expose remote state, falling back to local input.
     - Keyboard events and pasted text are queued and released one frame at a time.
 
 - `remote_ui_protocol.py`
@@ -56,7 +56,8 @@ The browser page can be installed as a PWA ("Add to Home Screen"), which runs it
     - Starts `TouchInjector` and `FrameStreamer`. Remote input is ignored while openpilot is engaged (local touch keeps working).
 
 - `remote_ui_auto.py`
-    - Zero-integration hook (see Installation). Starts the server, creates `RemoteUI` when the first browser connects and streams only while one is connected.
+    - Hook that `install.sh` adds to `ui.py` (see Installation). Runs the server for as long as the UI runs, creates `RemoteUI` when the first browser connects and streams only while one is connected.
+    - Keeps the UI drawing while a browser is connected, so the stream doesn't freeze when the display sleeps.
 
 - `stream_server.py`
     - Flask + flask-sock server on port `8081`.
@@ -97,25 +98,31 @@ struct SharedFrame {
 
 ## Installation
 
-On the device (or any machine with an openpilot checkout):
+Needs a current sunnypilot (or openpilot) branch, one that has `openpilot/selfdrive/ui/ui.py` and uses the `raylib_nb` bindings. The installer checks this before changing anything. cloudypilot has Remote UI built in and doesn't need it.
+
+SSH into the device and run:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/CHaucke89/op-remote-ui-raylib/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/CHaucke89/op-remote-ui-raylib/main/install.sh | bash
 ```
 
-Or from a clone: `./install.sh [OPENPILOT_DIR]` (default `/data/openpilot`).
+Reboot, then open `http://DEVICE_IP:8081`.
+
+From a clone, or on a PC, run `./install.sh [OPENPILOT_DIR]`. The default is the current directory if it's a checkout, otherwise `/data/openpilot`.
 
 The installer:
 
-1. Copies the files to `/data/op-remote-ui` (override with `INSTALL_DIR`).
-2. Installs Flask, flask-sock and Pillow into `/data/op-remote-ui/vendor` using openpilot's Python (`.venv` if present), so openpilot's own environment is untouched.
-3. Adds one marked line to `selfdrive/ui/ui.py` that imports `remote_ui_auto`. It is safe to re-run.
+1. Installs Flask, flask-sock and Pillow into `/data/op-remote-ui/vendor`, so openpilot's own environment is untouched.
+2. Copies the files to `/data/op-remote-ui` (`~/.local/share/op-remote-ui` on a machine without `/data`; override with `INSTALL_DIR`).
+3. Adds one marked block to `openpilot/selfdrive/ui/ui.py` that loads `remote_ui_auto`. If Remote UI fails to load, the UI starts without it.
 
-Restart the UI (or reboot) and open `http://DEVICE_IP:8081`.
+Updating sunnypilot or switching branches undoes the change to `ui.py`. Re-run the installer afterwards; it is safe to run any number of times.
 
-`remote_ui_auto` wraps `pyray.end_drawing` to capture each frame before the buffer swap, launches `stream_server.py` itself, and starts `RemoteUI` when the first browser connects. No render-loop edits or launch-script changes are needed. Set `OP_REMOTE_UI=0` to disable it without uninstalling.
+Set `OP_REMOTE_UI=0` in the UI's environment to disable it without uninstalling. To remove it and restore `ui.py`:
 
-To remove: `./uninstall.sh [OPENPILOT_DIR]`. openpilot updates may reset `ui.py`; just re-run `install.sh`.
+```bash
+/data/op-remote-ui/uninstall.sh
+```
 
 ### Manual integration
 
@@ -126,7 +133,6 @@ from remote_ui import RemoteUI
 
 remote = RemoteUI()          # after the window/GL context exists
 ...
-remote.update()              # each frame
 remote.stream_frame()        # each frame while a browser is connected, before end_drawing
 ...
 remote.close()
@@ -175,14 +181,20 @@ Examples:
 
 Run it directly from this directory (`python3 remote_ui.py`); imports are flat, so no openpilot package layout is required.
 
+Run the unit tests with openpilot's Python:
+
+```bash
+PYTHONPATH=. python -m unittest discover tests
+```
+
 ## Troubleshooting
 
 ### No frames in browser
 
 1. Confirm shared memory exists: `ls -lh /dev/shm/openpilot_ui_frames`
 2. Confirm server is running on port 8081.
-3. Check server logs for shared-memory connect/read errors.
-4. Confirm `remote.stream_frame()` is being called from the render loop.
+3. For server logs, stop the UI and run `stream_server.py` by hand with openpilot's Python.
+4. Confirm `ui.py` still has the `op-remote-ui` block; an update removes it. Re-run `install.sh` if it's gone.
 
 ### Input does not affect UI
 

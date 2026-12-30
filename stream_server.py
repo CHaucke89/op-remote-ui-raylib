@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import signal
 import time
 import json
 import socket
@@ -104,23 +105,19 @@ class DriveState:
 
   def start(self):
     try:
-      try:
-        from openpilot.cereal import messaging
-      except ImportError:
-        import cereal.messaging as messaging
+      import openpilot.cereal.messaging as messaging
     except ImportError as e:
       print(f"DriveState: cereal unavailable, not gating input here: {e}")
       return
 
-    # selfdriveStateSP (MADS) only exists on sunnypilot-based forks.
-    try:
-      sm = messaging.SubMaster(['deviceState', 'selfdriveState', 'selfdriveStateSP'])
-      has_sp = True
-    except Exception:
-      sm = messaging.SubMaster(['deviceState', 'selfdriveState'])
-      has_sp = False
-
     def loop():
+      # selfdriveStateSP (MADS) only exists on sunnypilot-based forks.
+      try:
+        sm = messaging.SubMaster(['deviceState', 'selfdriveState', 'selfdriveStateSP'])
+        has_sp = True
+      except Exception:
+        sm = messaging.SubMaster(['deviceState', 'selfdriveState'])
+        has_sp = False
       while True:
         sm.update(200)
         enabled = sm['selfdriveState'].enabled or (has_sp and sm['selfdriveStateSP'].mads.enabled)
@@ -496,7 +493,7 @@ def port_holder(port: int) -> str:
 
 
 def serve(port: int = HTTP_PORT, retry_s: float = BIND_RETRY_S) -> None:
-  # Manager doesn't restart a process that exits, so wait for a busy port instead of dying
+  # Wait for a busy port instead of dying
   while True:
     try:
       server = make_server('0.0.0.0', port, app, threaded=True)
@@ -508,8 +505,18 @@ def serve(port: int = HTTP_PORT, retry_s: float = BIND_RETRY_S) -> None:
   server.serve_forever()
 
 
+def exit_with_parent(parent_pid: int) -> None:
+  """The UI can be killed without cleaning up; don't outlive it and hold the port."""
+  while os.getppid() == parent_pid:
+    time.sleep(1)
+  os.kill(os.getpid(), signal.SIGINT)
+
+
 def main() -> None:
   global client_state
+  if parent_pid := os.environ.get("REMOTE_UI_PARENT_PID"):
+    threading.Thread(target=exit_with_parent, args=(int(parent_pid),), daemon=True).start()
+
   client_state = ClientStateWriter()
   wait_for_wifi()
 
