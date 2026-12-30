@@ -1,122 +1,120 @@
-"""Zero-integration hook: ``import remote_ui_auto`` wraps ``pyray.end_drawing`` and starts the server.
+"""Hooks Remote UI into the openpilot UI; ui.py calls install() (see install.sh).
 
-RemoteUI is created on the first browser connection. Set ``OP_REMOTE_UI=0`` to disable.
-Failures are swallowed so they can never take the UI down.
+Set OP_REMOTE_UI=0 to disable. Errors turn Remote UI off instead of taking the UI down.
 """
 
-import atexit
 import os
-import socket
+import signal
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VENDOR = os.path.join(HERE, "vendor")
-SERVER_PORT = 8081
-
-if os.path.isdir(VENDOR) and VENDOR not in sys.path:
-  sys.path.insert(0, VENDOR)
-if HERE not in sys.path:
-  sys.path.insert(0, HERE)
-
-_remote = None
-_server = None
-_client_state = None
-_server_started = False
-_disabled = os.environ.get("OP_REMOTE_UI", "1") == "0"
+SERVER_RESTART_S = 10.0
 
 
-def _server_listening() -> bool:
-  try:
-    with socket.create_connection(("127.0.0.1", SERVER_PORT), timeout=0.2):
-      return True
-  except OSError:
-    return False
+class ServerProcess:
+  """Keeps stream_server.py running as a child of the UI."""
+
+  def __init__(self, cores: set[int]):
+    self._cores = cores
+    self._proc: subprocess.Popen | None = None
+    self._started_at = 0.0
+
+  def ensure_running(self) -> None:
+    now = time.monotonic()
+    if self._proc is not None and (self._proc.poll() is None or now - self._started_at < SERVER_RESTART_S):
+      return
+    self._started_at = now
+    env = {
+      **os.environ,
+      "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),  # lets the server import cereal
+      "REMOTE_UI_PARENT_PID": str(os.getpid()),
+    }
+    self._proc = subprocess.Popen([sys.executable, os.path.join(HERE, "stream_server.py")], cwd=HERE, env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The UI pins itself to one core; the server shouldn't compete with it there.
+    os.sched_setaffinity(self._proc.pid, self._cores)
+
+  def stop(self) -> None:
+    if self._proc is not None:
+      self._proc.send_signal(signal.SIGINT)  # unlike SIGTERM, runs the server's cleanup
+      self._proc.wait(timeout=5)
 
 
-def _start_server():
-  global _server
-  if _server_listening():
-    return  # already running
-  env = dict(os.environ)
-  # Share the UI's import path so the server can reach cereal.
-  paths = [VENDOR, HERE, env.get("PYTHONPATH", ""), *(p for p in sys.path if p and os.path.isdir(p))]
-  env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for p in paths if p))
-  _server = subprocess.Popen(
-    [sys.executable, os.path.join(HERE, "stream_server.py")],
-    cwd=HERE,
-    env=env,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-  )
-
-
-def _shutdown():
-  global _remote, _server, _client_state
-  if _remote is not None:
-    try:
-      _remote.close()
-    except Exception:
-      pass
-    _remote = None
-  if _client_state is not None:
-    try:
-      _client_state.close()
-    except Exception:
-      pass
-    _client_state = None
-  if _server is not None:
-    try:
-      _server.terminate()
-    except Exception:
-      pass
-    _server = None
-
-
-def _frame():
-  """Runs once per frame, just before the buffer swap."""
-  global _remote, _client_state, _server_started
-  if not _server_started:
+class AutoRemoteUI:
+  def __init__(self, gui_app, cores: set[int]):
     from client_state import ClientStateReader
 
-    _client_state = ClientStateReader()
-    _start_server()
-    atexit.register(_shutdown)
-    _server_started = True
+    self._gui_app = gui_app
+    self._server = ServerProcess(cores)
+    self._client_state = ClientStateReader()
+    self._remote = None
+    self._was_connected = False
 
-  connected = _client_state.connected()
-  if _remote is None:
-    if not connected:
-      return
-    from remote_ui import RemoteUI
+  def update(self, rendered: bool) -> None:
+    """Runs after the UI's own per-frame work, while the frame is still open for capture."""
+    self._server.ensure_running()
 
-    _remote = RemoteUI()  # window/GL context exists by now
+    connected = self._client_state.connected()
+    if connected:
+      # The UI stops drawing when the display sleeps, which would freeze the stream.
+      self._gui_app.set_should_render(True)
+    elif self._was_connected:
+      from openpilot.selfdrive.ui.ui_state import device
+      self._gui_app.set_should_render(device.awake)
+    self._was_connected = connected
 
-  _remote.update()
-  if connected:
-    _remote.stream_frame()  # must run before the buffer swap
+    if connected and rendered:
+      if self._remote is None:
+        from remote_ui import RemoteUI
+        self._remote = RemoteUI()
+      self._remote.stream_frame()
 
-
-def _install():
-  import pyray as pr
-
-  orig_end_drawing = pr.end_drawing
-
-  def end_drawing():
-    global _disabled
-    if not _disabled:
-      try:
-        _frame()
-      except Exception as e:
-        print(f"remote_ui_auto: disabled ({e})")
-        _disabled = True
-    orig_end_drawing()
-
-  pr.end_drawing = end_drawing
+  def close(self) -> None:
+    try:
+      if self._remote is not None:
+        self._remote.close()
+    finally:
+      self._server.stop()
+      self._client_state.close()
 
 
-if not _disabled:
+def install() -> None:
+  if os.environ.get("OP_REMOTE_UI") == "0":
+    return
+
+  from openpilot.system.ui.lib.application import gui_app
+
+  cores = os.sched_getaffinity(0)  # read before the UI pins itself
+  orig_render = gui_app.render
+
+  def render():
+    auto = None
+    try:
+      auto = AutoRemoteUI(gui_app, cores)
+    except Exception as e:
+      print(f"remote_ui: disabled ({e!r})")
+
+    try:
+      for frame in orig_render():
+        yield frame
+        if auto is not None:
+          try:
+            auto.update(rendered=frame[0])
+          except Exception as e:
+            print(f"remote_ui: disabled ({e!r})")
+            _close(auto)
+            auto = None
+    finally:
+      if auto is not None:
+        _close(auto)
+
+  gui_app.render = render
+
+
+def _close(auto: AutoRemoteUI) -> None:
   try:
-    _install()
+    auto.close()
   except Exception as e:
-    print(f"remote_ui_auto: failed to install hook ({e})")
+    print(f"remote_ui: cleanup failed ({e!r})")

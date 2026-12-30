@@ -1,4 +1,4 @@
-"""raylib polls input rather than queueing events, so remote input is injected by patching pyray's input functions."""
+"""raylib polls input rather than queueing events, so remote input is injected by patching raylib_nb's input functions."""
 
 import json
 import os
@@ -8,7 +8,7 @@ import threading
 import time
 from collections import deque
 
-import pyray as pr
+import raylib_nb as pr
 
 from remote_ui_protocol import TOUCH_SOCKET_PATH
 
@@ -71,7 +71,7 @@ class TouchInjector:
     self._lock = threading.Lock()
     self._reset_remote_state()
 
-    # Keep references to the genuine pyray functions for local fallback.
+    # Keep references to the genuine raylib functions for local fallback.
     self._orig_get_touch_position = pr.get_touch_position
     self._orig_get_mouse_position = pr.get_mouse_position
     self._orig_is_mouse_button_down = pr.is_mouse_button_down
@@ -83,7 +83,6 @@ class TouchInjector:
     self._orig_is_key_pressed = pr.is_key_pressed
     self._orig_is_key_down = pr.is_key_down
     self._orig_is_key_released = pr.is_key_released
-    self._orig_is_key_up = pr.is_key_up
 
     self._setup_socket()
     self._apply_hooks()
@@ -190,7 +189,11 @@ class TouchInjector:
         # Position already updated above; keep button state as-is.
         pass
       elif msg_type in ("mouseup", "touchend", "dragend"):
-        self._release()
+        if self._down and not self._pressed_consumed:
+          # Down and up landed between two polls; hold like a click so the UI still sees the press.
+          self._down_until = now + CLICK_HOLD_S
+        else:
+          self._release()
       elif msg_type == "scroll":
         # Positive deltaY scrolls down in the browser; raylib's wheel
         # move is positive up, so invert.
@@ -393,14 +396,8 @@ class TouchInjector:
         return True
     return self._orig_is_key_released(key)
 
-  def _hook_is_key_up(self, key):
-    with self._lock:
-      if key in self._held_keys:
-        return False
-    return self._orig_is_key_up(key)
-
   def _apply_hooks(self):
-    print("TouchInjector: hooking pyray input functions")
+    print("TouchInjector: hooking raylib input functions")
     pr.get_touch_position = self._hook_get_touch_position
     pr.get_mouse_position = self._hook_get_mouse_position
     pr.is_mouse_button_down = self._hook_is_mouse_button_down
@@ -412,4 +409,3 @@ class TouchInjector:
     pr.is_key_pressed = self._hook_is_key_pressed
     pr.is_key_down = self._hook_is_key_down
     pr.is_key_released = self._hook_is_key_released
-    pr.is_key_up = self._hook_is_key_up
